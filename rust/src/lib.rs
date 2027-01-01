@@ -1,10 +1,13 @@
 //! Maritornes — community GPU node agent.
 //!
-//! Ventero assigns (offers, generations, leases); this agent executes locally
-//! in rootless Podman and reports telemetry. Local state lives in SQLite under
-//! the user state dir; configuration lives in `config.toml`. Local pause always
-//! prevails and a missing mandatory observation blocks execution.
+//! ClearML is the only scheduler, queue and job assigner. Maritornes installs,
+//! configures and supervises the ClearML Agent subprocess on the contributor
+//! node, enforces local consent/availability/limits, keeps node identity,
+//! inventory and heartbeat with Ventero, and serves local control. Local state
+//! lives in SQLite under the user state dir; configuration in `config.toml`.
+//! Local pause always prevails and a missing mandatory observation blocks.
 
+pub mod clearml_agent;
 pub mod cli;
 pub mod config;
 pub mod doctor;
@@ -13,10 +16,7 @@ pub mod inventory;
 pub mod local;
 pub mod metrics;
 pub mod policy;
-pub mod runtime;
-pub mod scheduler;
 pub mod service;
-pub mod spool;
 pub mod state;
 pub mod transport;
 

@@ -16,6 +16,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: bash -n provision-gpu-worker.sh && bash tests/provision-test.sh
+        working-directory: .
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked

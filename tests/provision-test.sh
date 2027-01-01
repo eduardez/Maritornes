@@ -46,6 +46,10 @@ validate_gpu_selection "0" "0" <<<"$HOST_2" || fail "single GPU grant rejected"
 pass "GPU_IDS=0 CDI_GPU=0 accepted on 2-GPU host"
 validate_gpu_selection "GPU-bbbb" "GPU-bbbb" <<<"$HOST_2" || fail "uuid grant rejected"
 pass "uuid grant accepted"
+if (validate_gpu_selection "0" "GPU-bbbb" <<<"$HOST_2") >/dev/null 2>&1; then fail "ungranted UUID accepted"; fi
+if (validate_gpu_selection "GPU-bbbb" "0" <<<"$HOST_2") >/dev/null 2>&1; then fail "ungranted index accepted"; fi
+validate_gpu_selection "GPU-bbbb" "1" <<<"$HOST_2" || fail "equivalent CDI index rejected"
+pass "CDI device must match a granted UUID or index"
 if (validate_gpu_selection "2" "2" <<<"$HOST_2") >/dev/null 2>&1; then fail "missing index accepted"; fi
 pass "missing index rejected"
 if (validate_gpu_selection "0" "all" <<<"$HOST_2") >/dev/null 2>&1; then fail "CDI all with partial grant accepted"; fi

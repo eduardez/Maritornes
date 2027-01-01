@@ -2,7 +2,7 @@
 # Provisiona un nodo piloto ClearML (modo legado, solo pruebas internas):
 # driver NVIDIA (DKMS) + CDI + Docker CE + agente ClearML en venv de usuario.
 # Ejecutar como usuario normal (usa sudo para pasos de sistema). Idempotente.
-# Modo comunitario (Maritornes, Podman rootless) es otro camino: ADR-001 en infra.
+# No instalar este daemon independiente en una GPU gestionada por Maritornes.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,8 +76,10 @@ validate_gpu_selection() {
     [[ ${#granted[@]} -eq ${#host_lines[@]} ]] || die "CDI_GPU=all exposes every host GPU but GPU_IDS grants only ${#granted[@]} of ${#host_lines[@]}; pin an index or uuid"
   elif [[ "$cdi_gpu" =~ ^[0-9]+$ ]]; then
     [[ -n "${idx_to_uuid[$cdi_gpu]:-}" ]] || die "CDI_GPU asks for index ${cdi_gpu}, not present"
+    [[ -n "${granted[${idx_to_uuid[$cdi_gpu]}]:-}" ]] || die "CDI_GPU outside GPU_IDS grant"
   elif [[ "$cdi_gpu" == GPU-* || "$cdi_gpu" == MIG-* ]]; then
     [[ -n "${uuid_to_idx[$cdi_gpu]:-}" ]] || die "CDI_GPU asks for uuid ${cdi_gpu}, not present"
+    [[ -n "${granted[$cdi_gpu]:-}" ]] || die "CDI_GPU outside GPU_IDS grant"
   else
     die "CDI_GPU must be an index, a GPU uuid or 'all': '${cdi_gpu}'"
   fi

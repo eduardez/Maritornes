@@ -1,16 +1,17 @@
-//! Local control: pause/resume, drain, stop-now, uninstall.
+//! Local control: pause/resume, drain, stop-now, uninstall, control socket.
 //!
-//! All operations work offline against the local store and the container
-//! runtime. `pause` prevails over every server-side instruction.
+//! All operations work offline against the local store and the managed ClearML
+//! Agent subprocess. `pause` prevails over every server-side instruction and
+//! stops the supervised agent; `resume` only clears the local pause.
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
-use crate::runtime::Runtime;
+use crate::clearml_agent;
+use crate::config::Config;
 use crate::state::Store;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -18,65 +19,61 @@ pub struct ControlResult {
     pub state: String,
     pub paused: bool,
     pub draining: bool,
-    pub stopped_containers: Vec<String>,
+    pub supervisor: clearml_agent::SupervisorStatus,
 }
 
-fn result(store: &Store, stopped: Vec<String>) -> Result<ControlResult> {
+fn result(store: &Store, cfg: &Config) -> Result<ControlResult> {
     Ok(ControlResult {
         state: store.local_state()?,
         paused: store.paused()?,
         draining: store.draining()?,
-        stopped_containers: stopped,
+        supervisor: clearml_agent::status(cfg)?,
     })
 }
 
-/// Pause the node: no new work; running attempts keep going until `stop-now`.
-pub fn pause(store: &Store) -> Result<ControlResult> {
+/// Pause the node and stop the supervised ClearML Agent subprocess.
+pub fn pause(store: &Store, cfg: &Config) -> Result<ControlResult> {
     store.set_paused(true)?;
     store.set_local_state("PAUSED")?;
-    result(store, Vec::new())
+    clearml_agent::stop_running(cfg, false)?;
+    result(store, cfg)
 }
 
 /// Resume only when not draining.
-pub fn resume(store: &Store) -> Result<ControlResult> {
+pub fn resume(store: &Store, cfg: &Config) -> Result<ControlResult> {
     store.set_paused(false)?;
     if !store.draining()? {
         store.set_local_state("AVAILABLE")?;
     }
-    result(store, Vec::new())
+    result(store, cfg)
 }
 
-/// Drain: finish current work, accept no new offers.
-pub fn drain(store: &Store) -> Result<ControlResult> {
+/// Drain: stop accepting new work and stop the supervised agent.
+pub fn drain(store: &Store, cfg: &Config) -> Result<ControlResult> {
     store.set_draining(true)?;
     store.set_local_state("DRAINING")?;
-    result(store, Vec::new())
+    clearml_agent::stop_running(cfg, false)?;
+    result(store, cfg)
 }
 
 /// Cancel a drain (undo).
-pub fn undrain(store: &Store) -> Result<ControlResult> {
+pub fn undrain(store: &Store, cfg: &Config) -> Result<ControlResult> {
     store.set_draining(false)?;
     if !store.paused()? {
         store.set_local_state("AVAILABLE")?;
     }
-    result(store, Vec::new())
+    result(store, cfg)
 }
 
-/// Stop all running containers now. Local only: reports to Ventero on the
-/// next contact (attempts become UNCERTAIN server-side if no finish arrives).
-pub fn stop_now(store: &Store, runtime: &dyn Runtime, now: DateTime<Utc>) -> Result<ControlResult> {
+/// Stop the supervised ClearML Agent now (force) and pause the node.
+///
+/// ClearML owns job state; once ClearML Agent has reported a stopped child as
+/// aborted/failed, the stopped process is only cleared here (no fake finish).
+pub fn stop_now(store: &Store, cfg: &Config) -> Result<ControlResult> {
     store.set_paused(true)?;
-    let mut stopped = Vec::new();
-    for (attempt_id, generation, state, container) in store.open_attempts()? {
-        let name =
-            container.unwrap_or_else(|| crate::runtime::container_name(&attempt_id, generation));
-        runtime.stop(&name)?;
-        store.finish_attempt(&attempt_id, generation, -15, now)?;
-        stopped.push(name);
-        tracing::info!(attempt = %attempt_id, from_state = %state, "stopped container by local control");
-    }
     store.set_local_state("PAUSED")?;
-    result(store, stopped)
+    clearml_agent::stop_running(cfg, true)?;
+    result(store, cfg)
 }
 
 /// What uninstall removes. Never deletes user data directories by default.
@@ -89,20 +86,60 @@ pub struct UninstallPlan {
 /// Uninstall is explicit and prints what it will remove before doing it.
 pub fn uninstall_plan(state_dir: &std::path::Path) -> UninstallPlan {
     UninstallPlan {
-        remove: vec![
-            format!("{} (local state, spool, identity)", state_dir.display()),
-            "maritornes binary".into(),
-            "systemd user unit (if installed)".into(),
+        remove: vec![format!(
+            "{} (agent state and identity files)",
+            state_dir.display()
+        )],
+        keep: vec![
+            "ventero/server data (on the server)".into(),
+            "ClearML Agent venv/config, user service and binary".into(),
         ],
-        keep: vec!["ventero/server data (on the server)".into()],
     }
 }
 
-/// Execute uninstall: stop containers, then remove the state dir if `confirm`.
-pub fn uninstall(store_dir: &std::path::Path, confirm: bool) -> Result<UninstallPlan> {
+/// Execute uninstall: stop the supervised agent, then remove only known owned
+/// files (state.db + SQLite sidecars, identity dir, control socket, pid/log) of
+/// a verified Maritornes state dir. Other user files in `state_dir` are kept.
+pub fn uninstall(
+    store_dir: &std::path::Path,
+    cfg: &Config,
+    confirm: bool,
+) -> Result<UninstallPlan> {
     let plan = uninstall_plan(store_dir);
-    if confirm && store_dir.exists() {
-        std::fs::remove_dir_all(store_dir)?;
+    if confirm {
+        clearml_agent::stop_running(cfg, true)?;
+        // Verify this really looks like our state dir before deleting anything.
+        let owned_indicator = store_dir.join("state.db").is_file()
+            || store_dir.join("identity").is_dir()
+            || store_dir.join("control.sock").exists();
+        if store_dir.exists() && owned_indicator {
+            for name in [
+                "state.db",
+                "state.db-wal",
+                "state.db-shm",
+                "control.sock",
+                "clearml-agent.pid",
+                "clearml-agent.lock",
+                "clearml-agent.log",
+            ] {
+                let path = store_dir.join(name);
+                if path.is_file() || path.is_symlink() {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+            let identity = store_dir.join("identity");
+            if identity.is_dir() && !identity.is_symlink() {
+                for name in ["key.pem", "node.crt", "node.csr", "ca.crt"] {
+                    let path = identity.join(name);
+                    if path.is_file() || path.is_symlink() {
+                        std::fs::remove_file(path)?;
+                    }
+                }
+                if std::fs::read_dir(&identity)?.next().is_none() {
+                    std::fs::remove_dir(identity)?;
+                }
+            }
+        }
     }
     Ok(plan)
 }
@@ -110,11 +147,7 @@ pub fn uninstall(store_dir: &std::path::Path, confirm: bool) -> Result<Uninstall
 /// Local control socket (spec §2): owner-only Unix socket, one JSON line per
 /// command, answered with one JSON line. Commands: status, pause, resume,
 /// drain, undrain, stop-now. No shell strings are accepted.
-pub fn serve_control_socket(
-    socket_path: &Path,
-    state_db: &Path,
-    runtime: std::sync::Arc<dyn Runtime + Send + Sync>,
-) -> Result<()> {
+pub fn serve_control_socket(socket_path: &Path, cfg: &Config) -> Result<()> {
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }
@@ -124,7 +157,7 @@ pub fn serve_control_socket(
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("binding local control socket {}", socket_path.display()))?;
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
-    let db = state_db.to_path_buf();
+    let owned = cfg.clone();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(match stream.try_clone() {
@@ -136,7 +169,7 @@ pub fn serve_control_socket(
                 continue;
             }
             let cmd = line.trim();
-            let store = match Store::open(&db) {
+            let store = match Store::open(&owned.state_db()) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = writeln!(stream, "{{\"ok\":false,\"error\":\"{e}\"}}");
@@ -144,14 +177,12 @@ pub fn serve_control_socket(
                 }
             };
             let out = match cmd {
-                "pause" => pause(&store).map(|r| serde_json::json!(r)),
-                "resume" => resume(&store).map(|r| serde_json::json!(r)),
-                "drain" => drain(&store).map(|r| serde_json::json!(r)),
-                "undrain" => undrain(&store).map(|r| serde_json::json!(r)),
-                "stop-now" => {
-                    stop_now(&store, runtime.as_ref(), Utc::now()).map(|r| serde_json::json!(r))
-                }
-                "status" => result(&store, Vec::new()).map(|r| serde_json::json!(r)),
+                "pause" => pause(&store, &owned).map(|r| serde_json::json!(r)),
+                "resume" => resume(&store, &owned).map(|r| serde_json::json!(r)),
+                "drain" => drain(&store, &owned).map(|r| serde_json::json!(r)),
+                "undrain" => undrain(&store, &owned).map(|r| serde_json::json!(r)),
+                "stop-now" => stop_now(&store, &owned).map(|r| serde_json::json!(r)),
+                "status" => result(&store, &owned).map(|r| serde_json::json!(r)),
                 _ => Err(anyhow::anyhow!("unknown control command")),
             };
             let payload = match out {
@@ -176,16 +207,31 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     #[test]
+    fn uninstall_keeps_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::for_tests(dir.path());
+        Store::open(&cfg.state_db()).unwrap();
+        std::fs::create_dir(cfg.identity_dir()).unwrap();
+        let other = cfg.identity_dir().join("notes");
+        std::fs::write(&other, "retain").unwrap();
+        uninstall(dir.path(), &cfg, true).unwrap();
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "retain");
+        assert!(!cfg.state_db().exists());
+    }
+
+    #[test]
     fn control_socket_answers_json_and_rejects_unknown() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("state.db");
+        let cfg: Config = toml::from_str(&format!(
+            "server_url = \"http://localhost\"\nnode_name = \"test\"\nstate_dir = \"{}\"\n[clearml]\nenabled = false\n",
+            dir.path().display()
+        ))
+        .unwrap();
         let sock = dir.path().join("control.sock");
         {
-            let store = Store::open(&db).unwrap();
-            let _ = store;
+            let _store = Store::open(&cfg.state_db()).unwrap();
         }
-        let runtime = std::sync::Arc::new(crate::runtime::MockRuntime::default());
-        serve_control_socket(&sock, &db, runtime).unwrap();
+        serve_control_socket(&sock, &cfg).unwrap();
         let mut stream = UnixStream::connect(&sock).unwrap();
         stream.write_all(b"pause\n").unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());

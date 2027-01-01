@@ -5,7 +5,7 @@ edition = "2021"
 resolver = "3"
 rust-version = "1.82"
 license = "Apache-2.0"
-description = "Community GPU node agent for CervantesLabs (executes locally, Ventero assigns)"
+description = "Community GPU node agent: supervises ClearML Agent, local consent/availability"
 
 [lib]
 name = "maritornes"

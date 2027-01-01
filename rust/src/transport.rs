@@ -69,20 +69,23 @@ impl Transport {
                 .context("loading node client identity (cert+key PEM)")?;
             builder = builder.identity(combined);
         }
-        if let Some(ca) = identity.ca_pem() {
+        let stored_ca = identity.ca_pem();
+        if let Some(ca) = stored_ca.as_deref() {
             let cert = reqwest::Certificate::from_pem(ca.as_bytes())
                 .context("loading internal CA certificate")?;
             builder = builder.add_root_certificate(cert);
         }
+        builder = add_env_ca(builder, stored_ca.as_deref())?;
         let client = builder.build().context("building HTTP client")?;
         Ok(Self { cfg, client })
     }
 
     /// Client without identity (bootstrap enrollment: CSR is not yet signed).
     pub fn anonymous(cfg: TransportConfig) -> Result<Self> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30));
+        let client = add_env_ca(builder, None)?
+            .build()
+            .context("building HTTP client")?;
         Ok(Self { cfg, client })
     }
 
@@ -182,6 +185,21 @@ impl Transport {
             }
         }
     }
+}
+
+fn add_env_ca(
+    builder: reqwest::blocking::ClientBuilder,
+    stored_ca: Option<&str>,
+) -> Result<reqwest::blocking::ClientBuilder> {
+    let Ok(ca) = std::env::var("MARITORNES_CA_CERT") else {
+        return Ok(builder);
+    };
+    if ca.trim().is_empty() || stored_ca.is_some_and(|stored| stored.trim() == ca.trim()) {
+        return Ok(builder);
+    }
+    let cert = reqwest::Certificate::from_pem(ca.as_bytes())
+        .context("loading MARITORNES_CA_CERT certificate")?;
+    Ok(builder.add_root_certificate(cert))
 }
 
 fn rand_jitter_ms(max: u64) -> u64 {

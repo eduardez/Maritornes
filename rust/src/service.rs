@@ -1,41 +1,48 @@
-//! Agent service orchestration: status, enroll, heartbeat, claim loop, spool flush.
+//! Agent service orchestration: status, enroll, heartbeat, inventory.
 //!
 //! All network calls go through [`crate::transport::Transport`] against Ventero;
-//! all durable decisions go through [`crate::state::Store`]. Local pause is
-//! surfaced to the server but always prevails locally.
+//! durable node flags go through [`crate::state::Store`]. Maritornes never
+//! accepts offers, claims jobs or runs containers: ClearML owns scheduling and
+//! ClearML Agent does the work under supervision. Local pause always prevails.
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+use crate::clearml_agent::{self, SupervisorStatus};
 use crate::config::Config;
 use crate::identity::Identity;
 use crate::inventory::nvidia;
 use crate::local;
 use crate::policy::{LocalPolicy, Observation};
-use crate::runtime::Runtime;
-use crate::scheduler;
-use crate::spool;
 use crate::state::Store;
-use crate::transport::{self, Transport, TransportConfig};
+use crate::transport::{Transport, TransportConfig};
 
 /// Extract a `LocalPolicy` from config json (missing fields use defaults).
 pub fn local_policy(cfg: &Config) -> LocalPolicy {
-    serde_json::from_value(cfg.policy.clone()).unwrap_or_default()
+    let mut policy = match serde_json::from_value::<LocalPolicy>(cfg.policy.clone()) {
+        Ok(p) => p,
+        Err(_) => LocalPolicy::invalid(),
+    };
+    if policy.gpu_uuid.is_empty() {
+        policy.gpu_uuid = cfg.clearml.gpu_uuid.clone();
+    }
+    policy
 }
 
 /// Current GPU observation for policy evaluation.
 pub fn observe(policy: &LocalPolicy, timeout_secs: u64) -> Observation {
     let list = nvidia::list(Duration::from_secs(timeout_secs));
-    let _ = policy;
+    // Select the observed GPU strictly by the configured UUID, never by index.
+    let selected = if policy.gpu_uuid.is_empty() {
+        None
+    } else {
+        list.iter().find(|a| a.uuid == policy.gpu_uuid)
+    };
     Observation {
-        gpu_uuid: list.first().map(|a| a.uuid.clone()),
-        observed_at: if list.is_empty() {
-            None
-        } else {
-            Some(Utc::now())
-        },
+        gpu_uuid: selected.map(|a| a.uuid.clone()),
+        observed_at: selected.map(|_| Utc::now()),
         battery_percent: crate::metrics::battery_percent(),
     }
 }
@@ -48,10 +55,9 @@ pub struct Status {
     pub local_state: String,
     pub paused: bool,
     pub draining: bool,
-    pub spool_bytes: i64,
-    pub open_attempts: usize,
     pub key_fingerprint: String,
     pub certificate_fingerprint: Option<String>,
+    pub supervisor: SupervisorStatus,
 }
 
 pub fn status(cfg: &Config, store: &Store, identity: &Identity) -> Result<Status> {
@@ -67,10 +73,9 @@ pub fn status(cfg: &Config, store: &Store, identity: &Identity) -> Result<Status
         local_state: store.local_state()?,
         paused: store.paused()?,
         draining: store.draining()?,
-        spool_bytes: store.spool_used_bytes()?,
-        open_attempts: store.open_attempts()?.len(),
         key_fingerprint: Identity::short_fp(&fp),
         certificate_fingerprint: cert_fp.map(|f| Identity::short_fp(&f)),
+        supervisor: clearml_agent::status(cfg)?,
     })
 }
 
@@ -162,7 +167,7 @@ pub fn enroll_wait_and_issue(
     }
 }
 
-/// Emit node heartbeat to Ventero (inventory + local state + policy).
+/// Emit node heartbeat to Ventero (inventory + local state + policy + agent).
 pub fn heartbeat(
     transport: &Transport,
     store: &Store,
@@ -170,6 +175,7 @@ pub fn heartbeat(
     gpu_timeout_secs: u64,
 ) -> Result<()> {
     let accelerators = nvidia::list(Duration::from_secs(gpu_timeout_secs));
+    let supervisor = clearml_agent::status(cfg).ok();
     let body = json!({
         "node_name": cfg.node_name,
         "local_state": store.local_state()?,
@@ -180,196 +186,16 @@ pub fn heartbeat(
                 "uuid": a.uuid, "index": a.index, "model": a.model,
                 "vram_mb": a.vram_mb, "driver_version": a.driver_version
             })).collect::<Vec<_>>(),
+            "clearml_agent": supervisor.as_ref().map(|s| json!({
+                "state": s.state, "pid": s.pid, "exit_code": s.exit_code,
+                "queue": s.queue, "gpu_uuid": s.gpu_uuid,
+            })),
         },
     });
     transport
         .post_json("/node/heartbeat", &body)
         .map_err(|e| anyhow::anyhow!("heartbeat failed: {e}"))?;
     Ok(())
-}
-
-/// Flush pending spool events for one attempt. Two-phase: PULL-safe POST then
-/// mark sent, so a crash before marking re-sends and a crash after marking
-/// never drops. Returns (sent, remaining).
-pub fn flush_events(
-    transport: &Transport,
-    store: &Store,
-    attempt_id: &str,
-    batch_limit: usize,
-) -> Result<(usize, usize)> {
-    let pending = store.spool_pending(batch_limit)?;
-    if pending.is_empty() {
-        return Ok((0, 0));
-    }
-    let batch: Vec<_> = pending
-        .iter()
-        .filter(|(_, a, _, _, _)| a == attempt_id)
-        .collect();
-    if batch.is_empty() {
-        return Ok((0, pending.len()));
-    }
-    let events: Vec<serde_json::Value> = batch
-        .iter()
-        .map(|(_, _, stream, seq, body)| {
-            let sample: serde_json::Value = serde_json::from_str(body).unwrap_or(json!({}));
-            let metric = sample
-                .get("metric")
-                .and_then(|v| v.as_str())
-                .unwrap_or("event")
-                .to_string();
-            let value = sample.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            json!({
-                "stream": stream,
-                "seq": seq,
-                "step": sample.get("step").and_then(|v| v.as_i64()),
-                "metric": metric,
-                "split": sample.get("split").and_then(|v| v.as_str()),
-                "value": value,
-            })
-        })
-        .collect();
-    let payload = json!({ "events": events });
-    transport
-        .put_json(&format!("/attempts/{attempt_id}/events"), &payload)
-        .map_err(|e| anyhow::anyhow!("event upload failed: {e}"))?;
-    let ids: Vec<i64> = batch.iter().map(|(id, _, _, _, _)| *id).collect();
-    store.spool_mark_sent(&ids, Utc::now())?;
-    let remaining = store.spool_pending(batch_limit)?.len();
-    Ok((ids.len(), remaining))
-}
-
-/// One cycle of the claim loop: heartbeat, claim next offer, evaluate, start.
-pub fn claim_once(
-    transport: &Transport,
-    store: &Store,
-    runtime: &dyn Runtime,
-    cfg: &Config,
-    offer_from_server: Option<serde_json::Value>,
-) -> Result<String> {
-    if store.paused()? {
-        return Ok("local_pause".into());
-    }
-    let offer_json = match offer_from_server {
-        Some(v) => v,
-        None => {
-            let key = transport::persisted_idempotency_key(store, "claim", &cfg.node_name)?;
-            transport
-                .post_json(
-                    "/node/claim",
-                    &json!({
-                        "node_name": cfg.node_name,
-                        "local_state": store.local_state()?,
-                        "request_key": key,
-                    }),
-                )
-                .map_err(|e| anyhow::anyhow!("claim failed: {e}"))?
-        }
-    };
-    if offer_json.is_null() || offer_json.get("attempt_id").is_none() {
-        return Ok("no_offer".into());
-    }
-    let offer: crate::policy::Offer = serde_json::from_value(offer_json)
-        .context("server offer did not match the expected schema")?;
-    let policy = local_policy(cfg);
-    let obs = observe(&policy, 5);
-    let decision = scheduler::accept_offer(store, &policy, &offer, &obs, Utc::now())?;
-    if !decision.allowed {
-        return Ok(format!("denied:{:?}", decision.reason));
-    }
-    // Re-verify the server obligation before touching the runtime.
-    if let Some(accel) = &offer.accelerator {
-        let obligation = crate::policy::Obligation {
-            attempt_id: offer.attempt_id.clone(),
-            generation: offer.generation,
-            image_digest: offer.image_digest.clone(),
-            digest_ref: offer.image_ref.clone(),
-            trust_profile: offer.trust_profile.clone(),
-            gpu_uuid: offer.gpu_uuid.clone(),
-            accelerator: accel.clone(),
-            vram_gb_required: offer.vram_gb_required,
-            expires_at: offer.expires_at,
-        };
-        let node_profile = cfg
-            .policy
-            .get("trust_profile")
-            .and_then(|v| v.as_str())
-            .unwrap_or("TRUSTED_SMOKE");
-        let check = crate::policy::validate_obligation(&policy, &obligation, node_profile);
-        if !check.allowed {
-            return Ok(format!("obligation_denied:{:?}", check.reason));
-        }
-    }
-    let image_ref = if offer.image_ref.is_empty() {
-        format!(
-            "{}@{}",
-            offer_image_repository(&offer.image_digest),
-            offer.image_digest
-        )
-    } else {
-        offer.image_ref.clone()
-    };
-    let spec = crate::runtime::RunSpec {
-        attempt_id: offer.attempt_id.clone(),
-        generation: offer.generation,
-        image_ref,
-        gpu_uuid: offer.gpu_uuid.clone(),
-        command: offer.command.clone(),
-        workdir: cfg
-            .state_dir
-            .join("work")
-            .join(&offer.attempt_id)
-            .display()
-            .to_string(),
-        tmpfs_mb: 512,
-        cpus: 2,
-        memory_mb: 4096,
-        pids_limit: 256,
-    };
-    // Confirm the offer (generation-fenced) before creating the container.
-    transport
-        .post_json(
-            &format!("/attempts/{}/start", offer.attempt_id),
-            &json!({ "generation": offer.generation }),
-        )
-        .map_err(|e| anyhow::anyhow!("attempt start failed: {e}"))?;
-    let name = scheduler::start_attempt(store, runtime, &offer, &spec, Utc::now())?;
-    transport::clear_idempotency_key(store, "claim", &cfg.node_name).ok();
-    tracing::info!(attempt = %offer.attempt_id, generation = offer.generation, %name, "started attempt");
-    Ok(format!("started:{name}"))
-}
-
-/// Renew the lease for a running attempt (fenced by generation). Returns the
-/// server lease expiry on success, or a descriptive error on 409/404.
-pub fn renew_lease(
-    transport: &Transport,
-    attempt_id: &str,
-    generation: i64,
-) -> Result<serde_json::Value> {
-    transport
-        .post_json(
-            &format!("/attempts/{attempt_id}/lease"),
-            &json!({ "generation": generation }),
-        )
-        .map_err(|e| anyhow::anyhow!("lease renew failed: {e}"))
-}
-
-/// Startup reconciliation: ask Ventero what this node still owes, then recover
-/// local containers before accepting new work.
-pub fn reconcile(
-    transport: &Transport,
-    store: &Store,
-    runtime: &dyn Runtime,
-) -> Result<serde_json::Value> {
-    let server = transport
-        .get_json("/node/reconcile")
-        .map_err(|e| anyhow::anyhow!("reconcile failed: {e}"))?;
-    let local = scheduler::recover(store, runtime, Utc::now())?;
-    Ok(json!({
-        "server": server,
-        "local_containers": local.iter().map(|(a, n, running)| json!({
-            "attempt_id": a, "container": n, "running": running
-        })).collect::<Vec<_>>(),
-    }))
 }
 
 /// Push the node's poka-yoke inventory with a strictly increasing revision.
@@ -398,142 +224,54 @@ pub fn push_inventory(
     Ok(resp)
 }
 
-/// Report a terminal attempt state to Ventero. Local state is finalized first
-/// when the server rejects (404/409): a dead attempt must not be reported as
-/// running forever. Returns the server response or the local finish note.
-pub fn report_finish(
-    transport: &Transport,
-    store: &Store,
-    attempt_id: &str,
-    generation: i64,
-    outcome: &str,
-    exit_code: Option<i32>,
-    workdir: &std::path::Path,
-) -> Result<serde_json::Value> {
-    let checkpoint = load_checkpoint(store, attempt_id).ok().flatten();
-    let hashes = if outcome == "FINISHED" {
-        collect_hashes(workdir)?
-    } else {
-        serde_json::json!({})
-    };
-    let body = json!({
-        "generation": generation,
-        "outcome": outcome,
-        "exit_code": exit_code,
-        "summary": checkpoint,
-        "hashes": hashes,
-    });
-    match transport.post_json(&format!("/attempts/{attempt_id}/finish"), &body) {
-        Ok(v) => {
-            store.finish_attempt(attempt_id, generation, exit_code.unwrap_or(0), Utc::now())?;
-            Ok(v)
-        }
-        Err(transport::TransportError::Fatal(msg)) => {
-            tracing::warn!(attempt = %attempt_id, "server rejected finish ({msg}); finalizing locally");
-            store.finish_attempt(attempt_id, generation, exit_code.unwrap_or(1), Utc::now())?;
-            Ok(json!({ "local_only": true, "reason": msg }))
-        }
-        Err(e) => Err(anyhow::anyhow!("finish failed: {e}")),
-    }
-}
-
-/// SHA-256 of every regular file in the attempt results dir, keyed by name.
-/// Symlinks and special files are rejected (spec §5 isolation).
-pub fn collect_hashes(dir: &std::path::Path) -> Result<serde_json::Value> {
-    use sha2::{Digest, Sha256};
-    let mut out = serde_json::Map::new();
-    if !dir.exists() {
-        return Ok(serde_json::Value::Object(out));
-    }
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        for entry in std::fs::read_dir(&current)? {
-            let entry = entry?;
-            let meta = std::fs::symlink_metadata(entry.path())?;
-            if meta.file_type().is_symlink() {
-                anyhow::bail!("refusing symlink in results: {}", entry.path().display());
-            }
-            if meta.is_dir() {
-                stack.push(entry.path());
-                continue;
-            }
-            if !meta.is_file() {
-                anyhow::bail!(
-                    "refusing special file in results: {}",
-                    entry.path().display()
-                );
-            }
-            let rel = entry
-                .path()
-                .strip_prefix(dir)
-                .unwrap_or(&entry.path())
-                .to_string_lossy()
-                .to_string();
-            let bytes = std::fs::read(entry.path())?;
-            let digest = hex::encode(Sha256::digest(&bytes));
-            out.insert(rel, serde_json::Value::String(digest));
-        }
-    }
-    Ok(serde_json::Value::Object(out))
-}
-
-/// Flush every spooled event for an attempt to Ventero. A transport failure is
-/// non-fatal for the caller: events stay in the local spool until next flush.
-pub fn flush_attempt_events(
-    transport: &Transport,
-    store: &Store,
-    attempt_id: &str,
-) -> Result<(usize, usize)> {
-    match flush_events(transport, store, attempt_id, 200) {
-        Ok(n) => Ok(n),
-        Err(e) => {
-            tracing::warn!(attempt = %attempt_id, "event flush deferred (offline): {e}");
-            Ok((0, store.spool_pending(200)?.len()))
-        }
-    }
-}
-
-/// Save/read a small JSON checkpoint locally (used after successful flush).
-pub fn save_checkpoint(
-    store: &Store,
-    attempt_id: &str,
-    checkpoint: &serde_json::Value,
-) -> Result<()> {
-    store.set_meta(&format!("checkpoint:{attempt_id}"), &checkpoint.to_string())
-}
-
-pub fn load_checkpoint(store: &Store, attempt_id: &str) -> Result<Option<serde_json::Value>> {
-    Ok(store
-        .get_meta(&format!("checkpoint:{attempt_id}"))?
-        .and_then(|s| serde_json::from_str(&s).ok()))
-}
-
-/// The offer's `image_digest` has the form `registry/repo@sha256:...` already
-/// or just `sha256:...`; the server sends the full digest reference.
-fn offer_image_repository(image_digest: &str) -> String {
-    if image_digest.contains('@') {
-        image_digest
-            .split('@')
-            .next()
-            .unwrap_or(image_digest)
-            .to_string()
-    } else {
-        image_digest.to_string()
-    }
-}
-
 /// Ensure a transport exists; errors are explicit when not enrolled.
 pub fn node_transport(cfg: &Config, identity: &Identity) -> Result<Transport> {
     Transport::with_identity(TransportConfig::new(cfg.server_url.clone()), identity)
 }
 
-/// CLI entry for `doctor` with the run inventory.
+/// CLI entry for `doctor` with the selected GPU UUID and live inventory.
 pub fn doctor_with_inventory(
-    granted_uuids: &[String],
+    selected_gpu_uuid: Option<&str>,
     gpu_timeout_secs: u64,
 ) -> crate::doctor::DoctorReport {
     let accelerators = nvidia::list(Duration::from_secs(gpu_timeout_secs));
-    crate::doctor::run(granted_uuids, &accelerators)
+    let mut report = match selected_gpu_uuid {
+        Some(uuid) if !uuid.trim().is_empty() => {
+            crate::doctor::run(&[uuid.to_string()], &accelerators)
+        }
+        _ => crate::doctor::run(&[], &accelerators),
+    };
+    let present = selected_gpu_uuid
+        .filter(|u| !u.trim().is_empty())
+        .map(|u| accelerators.iter().any(|a| a.uuid == u))
+        .unwrap_or(false);
+    let check = if present {
+        crate::doctor::Check {
+            name: "selected-gpu".into(),
+            ok: true,
+            detail: format!("selected GPU {} present", selected_gpu_uuid.unwrap_or("")),
+            fix: String::new(),
+        }
+    } else {
+        crate::doctor::Check {
+            name: "selected-gpu".into(),
+            ok: false,
+            detail: match selected_gpu_uuid.filter(|u| !u.trim().is_empty()) {
+                Some(u) => format!("selected GPU {u} not found in inventory"),
+                None => "no clearml.gpu_uuid selected".into(),
+            },
+            fix: "set [clearml] gpu_uuid to the UUID of the granted GPU".into(),
+        }
+    };
+    report.healthy = report.healthy && check.ok;
+    report.checks.push(check);
+    report
+}
+
+/// Whether a heartbeat failure means Ventero revoked node eligibility (HTTP 403).
+pub fn is_revoked(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("HTTP 403") || text.contains("revoked") || text.contains("forbidden")
 }
 
 /// Convenience: local control result for CLI.
@@ -542,16 +280,6 @@ pub fn control_json(res: &local::ControlResult) -> serde_json::Value {
         "state": res.state,
         "paused": res.paused,
         "draining": res.draining,
-        "stopped_containers": res.stopped_containers,
+        "supervisor": res.supervisor,
     })
-}
-
-/// Validate a spool payload batch through the bounded spool (used by CLI/tests).
-pub fn ingest_events(
-    store: &Store,
-    attempt_id: &str,
-    stream: &str,
-    body: &str,
-) -> Result<spool::IngestReport> {
-    spool::ingest_jsonl(store, attempt_id, stream, body, Utc::now())
 }

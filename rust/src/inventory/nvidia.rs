@@ -51,81 +51,63 @@ fn via_nvml() -> Option<Vec<Accelerator>> {
 }
 
 fn via_nvidia_smi(timeout: Duration) -> Vec<Accelerator> {
-    let args = [
-        "--query-gpu=index,uuid,name,memory.total,driver_version",
-        "--format=csv,noheader,nounits",
-    ];
-    let mut child = match std::process::Command::new("nvidia-smi")
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    let out = match std::process::Command::new("timeout")
+        .arg(format!("{}s", timeout.as_secs().max(1)))
+        .args([
+            "nvidia-smi",
+            "--query-gpu=index,uuid,name,memory.total,driver_version",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
     {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
     };
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Vec::new();
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => return Vec::new(),
-        }
-    }
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    parse_csv(&String::from_utf8_lossy(&output.stdout))
+    parse_csv(&String::from_utf8_lossy(&out.stdout))
 }
 
 fn parse_csv(text: &str) -> Vec<Accelerator> {
-    let mut list = Vec::new();
+    let mut out = Vec::new();
     for line in text.lines() {
-        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-        if cols.len() < 5 {
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.len() < 5 {
             continue;
         }
-        let index = match cols[0].parse() {
-            Ok(i) => i,
-            Err(_) => continue,
+        let (Ok(index), Ok(vram_mb)) = (parts[0].parse::<u32>(), parts[3].parse::<u64>()) else {
+            continue;
         };
-        let vram_mb = cols[3].parse().unwrap_or(0);
-        list.push(Accelerator {
-            uuid: cols[1].to_string(),
+        out.push(Accelerator {
             index,
-            model: cols[2].to_string(),
+            uuid: parts[1].to_string(),
+            model: parts[2].to_string(),
             vram_mb,
-            driver_version: cols[4].to_string(),
+            driver_version: parts[4].to_string(),
         });
     }
-    list
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const SAMPLE: &str =
+        "0, GPU-abc, Quadro RTX 4000, 8192, 550.54\n1, GPU-def, RTX 4090, 24564, 550.54\n";
+
     #[test]
     fn parses_nvidia_smi_csv() {
-        let text = "0, GPU-1111, NVIDIA GeForce GTX 1050, 4096, 570.10\n1, GPU-2222, RTX 4090, 24564, 570.10\n";
-        let list = parse_csv(text);
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].uuid, "GPU-1111");
-        assert_eq!(list[0].vram_mb, 4096);
-        assert_eq!(list[1].index, 1);
+        let gpus = parse_csv(SAMPLE);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].uuid, "GPU-abc");
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(gpus[0].model, "Quadro RTX 4000");
+        assert_eq!(gpus[0].vram_mb, 8192);
+        assert_eq!(gpus[0].driver_version, "550.54");
     }
 
     #[test]
     fn ignores_malformed_lines() {
-        assert!(parse_csv("garbage\n").is_empty());
+        let gpus = parse_csv("garbage\n0, GPU-a, Name, 100\n");
+        assert!(gpus.is_empty());
     }
 }

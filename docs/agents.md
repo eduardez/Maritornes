@@ -52,6 +52,6 @@ cd rust && cargo fmt --check && cargo clippy --all-targets -- -D warnings \
   && cargo test --locked && cargo doc --no-deps
 ```
 
-Los tests no usan GPU, Podman real, ClearML, Ventero ni red: `MockRuntime` y
-transporte simulado. `tests/provision-test.sh` fija variables de entorno falsas y
-stubea `nvidia-smi`.
+Los tests no usan GPU, Podman real, ClearML, Ventero ni red: usan estado en
+memoria/SQLite temporal, política pura y subproceso `clearml-agent` falso.
+`tests/provision-test.sh` fija variables de entorno falsas y stubea `nvidia-smi`.
