@@ -1,35 +1,53 @@
-# Provisioning nodo GPU
+# Maritornes
 
-`provision-gpu-worker.sh` prepara una máquina Rocky/RHEL 9 desde cero para ofrecer su GPU a ClearML:
+Agente de nodo comunitario (Rust) que ejecuta trabajo GPU en Podman rootless y
+publica telemetría a Ventero. ClearML queda solo como tracking (ADR-001 en
+`../infra/docs/decisions/0012-maritornes-comunidad.md`).
 
-1. Repos EPEL + NVIDIA CUDA (`cuda-rhel9`) + Docker CE.
-2. Driver NVIDIA vía DKMS (`kmod-nvidia-latest-dkms`, `nvidia-driver-cuda`), solo si falta `nvidia-smi`.
-3. `nvidia-container-toolkit-base`, `nvidia-cdi-refresh` y CDI (`/var/run/cdi/nvidia.yaml`).
-4. SELinux: `container_use_devices on` (persistente) si está en Enforcing.
-5. Docker CE como servicio del sistema; usuario añadido al grupo `docker`.
-6. venv Python 3.13 con `clearml-agent` y `~/clearml.conf` (modo 600, desde `.env`).
-7. Servicio systemd de usuario `clearml-agent.service` con `CLEARML_DOCKER_SKIP_GPUS_FLAG=1`,
-   `--docker`, `--gpus <id>`, `--create-queue`, cola configurable y
-   `agent.extra_docker_arguments: ["--device=nvidia.com/gpu=all"]`.
-8. Smoke test `docker run --device nvidia.com/gpu=... ubuntu:24.04 nvidia-smi -L`.
+## Contenido
 
-## Uso
+| ruta | contenido |
+|---|---|
+| `provision-gpu-worker.sh` | modo **legado** piloto ClearML (solo pruebas internas de lectura). No usar junto al modo Maritornes en el mismo dispositivo. |
+| `.env.example` | plantilla de entorno para el modo legado (parser estricto, sin `source`/`eval`) |
+| `tests/provision-test.sh` | comprobaciones del parser `.env` y de la validación de GPU |
+| `rust/` | crate `maritornes` (lib + bin): estado local SQLite, política, runtime rootless, spool |
+| `docs/evidence/` | evidencias física saneadas (sin secretos) |
+
+## Modo legado (provisioning ClearML)
 
 ```bash
-cp .env.example .env
-$EDITOR .env
+cp .env.example .env   # chmod 600; rellenar CLEARML_* y CLEARML_AGENT_VERSION
 bash provision-gpu-worker.sh
 ```
 
-Tras crear el grupo `docker`, el script avisa de re-login; el servicio de usuario arranca entonces
-(`systemctl --user enable --now clearml-agent.service`).
+- Parser estricto de `.env`: líneas `NAME=value` (`^[A-Z_][A-Z0-9_]*$`),
+  comentarios `#`. Cualquier `$`, backtick, `eval` o `source` → error, no se
+  ejecuta nada.
+- `CLEARML_AGENT_VERSION` es obligatorio (sin default); la imagen va fijada por
+  digest (`nvidia/cuda:12.6.3-cudnn-runtime-ubuntu20.04@sha256:d725ef37…`).
+- `GPU_IDS` y `CDI_GPU` se validan contra `nvidia-smi --query-gpu=index,uuid`:
+  índice/UUID inexistente o más GPUs de las cedidas → error. `CDI_GPU` default
+  `0`; `all` solo si `GPU_IDS` cede todas las del host.
+- Idempotencia: re-ejecutar con driver presente no reinstala; re-ejecutar con
+  `nvidia-smi` ausente instala driver y vuelve a medir; tras reinicio del host
+  el servicio de usuario arranca (con linger). Ver `docs/idempotency.md`.
 
-## Notas
+## Verificación local (sin GPU ni root)
 
-- `--device=nvidia.com/gpu=...` sustituye a `--gpus all` de Docker porque el daemon no tiene un
-  runtime nvidia configurado; el toolkit inyecta CDI y `CLEARML_DOCKER_SKIP_GPUS_FLAG=1` evita que el agente
-  añada `--gpus` (falla con CDI).
-- `--gpus`/`GPU_IDS` selecciona qué GPU registra el agente; `CDI_GPU` qué dispositivo CDI exponen los contenedores
-  (`all` por defecto).
-- Secure Boot activo: los módulos DKMS requieren enrollar la clave MOK (el script avisa).
-- No ejecutar como root: los pasos de sistema usan `sudo` y los del agente viven en el home del usuario.
+```bash
+bash -n provision-gpu-worker.sh
+bash tests/provision-test.sh
+```
+
+`tests/provision-test.sh` cubre: `.env` válido, `.env` malicioso rechazado y no
+ejecutado, clave inválida, concesión por índice/UUID, índice inexistente,
+sobre-concesión, `CDI_GPU=all` con concesión parcial, ausencia de `eval`/source
+y versión/digest fijados.
+
+## Coordinación con Ventero
+
+Nombres de tablas/estados/campos son los de `ventero` (`workers`,
+`job_attempts`, `resource_reservations`, `node_credentials`); no se renombran.
+Ventero asigna (ofertas, `generation`, `lease`), Maritornes ejecuta y decide
+localmente (política: pausa local prevalece siempre).

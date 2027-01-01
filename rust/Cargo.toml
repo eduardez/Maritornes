@@ -1,0 +1,44 @@
+[package]
+name = "maritornes"
+version = "0.1.0"
+edition = "2021"
+resolver = "3"
+rust-version = "1.82"
+license = "Apache-2.0"
+description = "Community GPU node agent for CervantesLabs (executes locally, Ventero assigns)"
+
+[lib]
+name = "maritornes"
+path = "src/lib.rs"
+
+[[bin]]
+name = "maritornes"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite_migration = "1"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "blocking"] }
+rcgen = "0.13"
+nvml-wrapper = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = "thin"
