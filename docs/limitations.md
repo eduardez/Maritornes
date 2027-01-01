@@ -16,9 +16,15 @@
 - **Verificado físicamente** (Israfel, ClearML Server real, 2027-01-01):
   instalación del venv fijado `clearml-agent==4.0.19`, `clearml.conf` privado
   regenerado, arranque del daemon contra ClearML real, ejecución de contenedor
-  GPU con Podman rootless + CDI (`--device nvidia.com/gpu=<uuid>`) con
-  `--network=none --read-only --cap-drop=ALL`, parada y reanudación, y dos runs
-  reales (V-1187/V-1188) sin duplicados: una tarea ClearML por intento.
+  GPU con Podman rootless + CDI (`--device nvidia.com/gpu=<uuid>`), `--cap-drop=ALL`,
+  `--security-opt=no-new-privileges`, `--tmpfs /work`, `--userns=keep-id`,
+  `--memory`/`--pids-limit`, parada y reanudación, y dos runs reales
+  (V-1187/V-1188) sin duplicados: una tarea ClearML por intento.
+  El contenedor gestionado por ClearML **conserva red** (la necesita para
+  hablar con la API ClearML) y no lleva `--network=none` ni `--read-only`;
+  el aislamiento total (`--network=none --read-only --cap-drop=ALL`, sin
+  credenciales) solo se validó en el control CUDA directo fuera de ClearML
+  (`cuda-proof-pr2.py`, `evidence/cuda.json`).
 - El shim `docker`→Podman inyecta `-l io.maritornes.owner=<sha256>` (token
   determinista por config: cola + GPU UUID + digest de imagen) **antes** del
   image positional. `stop`/`pause`/`crash`/`stop --now` limpian solo contenedores
