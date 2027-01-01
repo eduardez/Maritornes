@@ -10,9 +10,47 @@ publica telemetría a Ventero. ClearML queda solo como tracking (ADR-001 en
 |---|---|
 | `provision-gpu-worker.sh` | modo **legado** piloto ClearML (solo pruebas internas de lectura). No usar junto al modo Maritornes en el mismo dispositivo. |
 | `.env.example` | plantilla de entorno para el modo legado (parser estricto, sin `source`/`eval`) |
-| `tests/provision-test.sh` | comprobaciones del parser `.env` y de la validación de GPU |
-| `rust/` | crate `maritornes` (lib + bin): estado local SQLite, política, runtime rootless, spool |
-| `docs/evidence/` | evidencias física saneadas (sin secretos) |
+| `tests/provision-test.sh` | 11 comprobaciones del parser `.env` y de la validación de GPU |
+| `scripts/acceptance-pr0{4,6,7}.sh` | guiones manuales de aceptación física (no aplican infraestructura) |
+| `rust/` | crate `maritornes` 0.1.0 (lib + bin): `cli`, `config`, `identity`, `transport`, `state`, `policy`, `scheduler`, `runtime/{mod,podman}`, `spool`, `metrics`, `inventory/nvidia`, `doctor`, `local`, `service`; 16 tests |
+| `rust/.github/workflows/ci.yml` | CI: `fmt --check`, `clippy -D warnings`, `test --locked`, `doc` con `-D warnings` |
+| `docs/architecture.md` | módulos, protocolo con Ventero, SQLite, política, runtime, CLI |
+| `docs/limitations.md` | límites y aceptación física pendiente |
+| `docs/agents.md` | skills, subagentes y flujo de verificación |
+| `docs/idempotency.md` | idempotencia del provisioning legado |
+| `docs/evidence/` | evidencias físicas saneadas (sin secretos) |
+| `devlog/` | registros fechados de cambios y verificaciones |
+
+Estado: PR00–PR07 y cierre de auditoría están implementados en el repositorio
+local (`rust/` y `scripts/`); la aceptación física permanece pendiente. El modo
+legado ClearML sigue disponible para el piloto interno.
+
+## Compilación y checks del agente
+
+```bash
+cd rust
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked   # 3 lib + 9 policy + 4 state = 16 tests
+cargo doc --no-deps
+```
+
+Tests offline: `MockRuntime` y sin red/GPU/Podman/ClearML/Ventero reales.
+
+Uso local (requiere `config.toml` en `~/.config/maritornes/config.toml` o
+`--config`; estado en `~/.local/state/maritornes`):
+
+```bash
+maritornes enroll --wait 600
+maritornes doctor
+maritornes resume
+maritornes run --interval 10
+maritornes status --json
+```
+
+`enroll` deja el nodo en pausa local hasta `doctor` y `resume`. Otros comandos:
+`pause`, `drain`, `drain --undo`, `stop --now`, `once`, `reconcile`, `privacy`,
+`uninstall [--confirm]`. Detalle en `docs/architecture.md`.
 
 ## Modo legado (provisioning ClearML)
 
@@ -33,7 +71,7 @@ bash provision-gpu-worker.sh
   `nvidia-smi` ausente instala driver y vuelve a medir; tras reinicio del host
   el servicio de usuario arranca (con linger). Ver `docs/idempotency.md`.
 
-## Verificación local (sin GPU ni root)
+## Verificación local sin GPU ni root
 
 ```bash
 bash -n provision-gpu-worker.sh

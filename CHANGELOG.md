@@ -4,6 +4,22 @@ Formato: una entrada por PR de la ruta crítica PR00–PR07.
 
 ## [Unreleased]
 
+### Documentación — refresco desde código y estado local (2027-01-01)
+
+- `README.md`: tabla de contenido actualizada (módulos Rust, tests, CI, scripts
+  de aceptación, `docs/architecture.md`, `docs/limitations.md`, `docs/agents.md`)
+  y uso del agente (`enroll`, `doctor`, `resume`, `run`).
+- Nuevos `docs/architecture.md` (mapa de módulos, `config.toml`/SQLite, orden y
+  razones de `policy::evaluate` y `validate_obligation`, flags de
+  `PodmanRuntime::create_args`, endpoints de Ventero, CLI, socket local, spool,
+  tests) y `docs/limitations.md` (aceptación física pendiente y límites
+  actuales del agente).
+- `docs/agents.md`: enlaces a la nueva documentación de arquitectura.
+- Verificación local (sin editar `rust/`): `cargo fmt --check` sin avisos,
+  `cargo clippy --all-targets -- -D warnings` sin avisos, `cargo test --locked`
+  16 tests (3 lib + 9 policy + 4 state) OK, `cargo doc --no-deps` OK,
+  `bash tests/provision-test.sh` 11/11 OK.
+
 ### PR00 — Auditoría y ADR-001 (infra)
 - `infra/docs/decisions/0012-maritornes-comunidad.md`: ADR-001 (Maritornes ejecuta, Ventero asigna, ClearML solo tracking), cabeceras mTLS verificadas y contingencia BYOCA/nginx.
 - `infra/docs/inventory/access-matrix.md`, `credential-map.md`.
