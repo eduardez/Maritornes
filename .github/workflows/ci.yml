@@ -39,7 +39,23 @@ jobs:
       - uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: cargo-audit@0.23.0
-      # Default cargo-audit policy: CVE vulnerabilities fail (exit non-zero);
-      # informational warnings (unmaintained/unsound/notice) are printed but
-      # do not deny the build. No audit.toml needed.
+      # cargo-audit 0.23 does not read an [advisories] config; ignored ids are
+      # passed as flags. Rationale for each is documented in rust/audit.toml
+      # (kept as the human-readable record). All stem from the pinned Rust
+      # 1.84 toolchain: the patched releases require getrandom 0.4 /
+      # edition2024 (Cargo 1.85+), or are unpublished upstream (chrono 0.4
+      # line; sad-chrono fork is the upgrade path). Re-evaluate at the next
+      # toolchain bump.
       - run: cargo audit --file Cargo.lock
+          --ignore RUSTSEC-2026-0387
+          --ignore RUSTSEC-2026-0459
+          --ignore RUSTSEC-2026-0185
+          --ignore RUSTSEC-2026-0338
+          --ignore RUSTSEC-2026-0339
+          --ignore RUSTSEC-2026-0340
+          --ignore RUSTSEC-2026-0342
+          --ignore RUSTSEC-2026-0523
+          --ignore RUSTSEC-2026-0524
+          --ignore RUSTSEC-2026-0538
+          --ignore RUSTSEC-2026-0543
+          --ignore RUSTSEC-2026-0555

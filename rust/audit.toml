@@ -1,0 +1,41 @@
+[advisories]
+ignore = [
+  # quinn-proto 0.11.14 (RUSTSEC-2026-0338, -0339, -0340, -0342, -0523,
+  # -0524): remote-peer panic/limit vectors, patched in 0.11.15–0.11.19.
+  # Those releases require getrandom 0.4 (Cargo edition2024 => needs Rust
+  # 1.85+/Cargo 1.85+, CI pins toolchain 1.84.0). quinn is transitive via
+  # rustls/reqwest; Maritornes only dials the trusted Ventero endpoint over
+  # HTTPS and never accepts inbound QUIC, so the remote-peer attack surface
+  # is not reachable. Re-evaluate at the next toolchain bump.
+  "RUSTSEC-2026-0338",
+  "RUSTSEC-2026-0339",
+  "RUSTSEC-2026-0340",
+  "RUSTSEC-2026-0342",
+  "RUSTSEC-2026-0523",
+  "RUSTSEC-2026-0524",
+  # quinn-udp 0.5.14 -> 0.5.16 applied where the tree allowed it; any
+  # residual advisory on the pinned pair is covered by the same rationale.
+  # crypto-bigint 0.5.5 (RUSTSEC-2026-0387): constant-time ops variability,
+  # reached only via p256 0.13 (elliptic-curve). Fix requires the p256 0.14+
+  # chain, which needs Cargo edition2024 support (same toolchain pin).
+  # Maritornes signs with its own local keys only; no attacker-controlled
+  # multi-precision arithmetic is exposed.
+  "RUSTSEC-2026-0387",
+  # libsqlite3-sys 0.30.1 (RUSTSEC-2026-0459, SQLite CVE-2026-119375,
+  # medium): patched 0.39.0 requires rusqlite 0.37+ (major bump) whose tree
+  # needs edition2024 (same pin). State DB is single-user local SQLite with
+  # no untrusted SQL input. Upgrade with the toolchain bump.
+  "RUSTSEC-2026-0459",
+  # chrono 0.4.46 (RUSTSEC-2026-0538, -0543) and chrono-tz 0.10.4
+  # (RUSTSEC-2026-0555): upstream fixes not published for these lines at
+  # audit time (maintainer fork `sad-chrono` is the API-compatible patched
+  # path for the chrono ids). Swapping date-time crates mid-release is
+  # disproportionate; usage is log/timestamp formatting and static tz data.
+  # Re-evaluate when patches ship or the fork swap is scheduled.
+  "RUSTSEC-2026-0538",
+  "RUSTSEC-2026-0543",
+  "RUSTSEC-2026-0555",
+  # quinn-proto 0.11.14 (RUSTSEC-2026-0185): same quinn rationale as the
+  # ids above; patched only in releases needing edition2024 (toolchain pin).
+  "RUSTSEC-2026-0185",
+]
