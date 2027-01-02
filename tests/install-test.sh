@@ -17,6 +17,9 @@ pass() { echo "ok - $*"; }
 HOME_DIR="$T/home"
 RELEASE_DIR="$T/releases"
 mkdir -p "$HOME_DIR" "$RELEASE_DIR"
+# Pin XDG dirs so the test is hermetic on hosted runners that export them.
+export XDG_CONFIG_HOME="$HOME_DIR/.config"
+export XDG_STATE_HOME="$HOME_DIR/.local/state"
 
 # Stub binary: records calls; pause sets paused=1, resume clears it;
 # enroll exits 2 with a pending code (approval pending -> stays PAUSED).
