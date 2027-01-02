@@ -4,6 +4,20 @@ Formato: una entrada por PR de la ruta crítica PR00–PR07.
 
 ## [Unreleased]
 
+### Sync arquitectura ClearML (2027-01-02)
+
+- Decisión vigente (ADR-0012 revisada): ClearML es scheduler/colas/asignación;
+  Ventero valida, valida artefacto y encola; Maritornes instala, configura y
+  supervisa `clearml-agent` bajo consentimiento/política local; sin scheduler,
+  lease, oferta ni ejecutor Rust propio. La entrada histórica PR00–PR07 y la
+  sección de documentación 2027-01-01 se conservan como historial.
+- `docs/architecture.md` y `docs/limitations.md` de `main` `2ba44a2` ya reflejan
+  el estado; CI remoto 53215691628 verde y suite local 39 tests.
+- Verificado en laboratorio Israfel (GTX 1050, ClearML real): V-1187/V-1188;
+  riesgos abiertos: contenedor gestionado ClearML conserva red, `clearml.conf`
+  y rootfs escribible; ClearML OSS sin RBAC por cola. Comunidad/producción no
+  abiertas.
+
 ### Documentación — refresco desde código y estado local (2027-01-01)
 
 - `README.md`: tabla de contenido actualizada (módulos Rust, tests, CI, scripts
