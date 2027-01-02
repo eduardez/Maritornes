@@ -8,6 +8,11 @@ publica estado de control local. Ventero valida la PR, crea y encola la tarea
 en ClearML, consulta su estado y publica resultados en GitHub y Discord.
 ADR-001 en `../infra/docs/decisions/0012-maritornes-comunidad.md`.
 
+Portal de documentación técnica:
+[Wiki de CervantesLabs](https://github.com/cervanteslabs/infra/wiki) (navegación)
+y documentación canónica en
+[`cervanteslabs/infra/docs`](https://github.com/cervanteslabs/infra/tree/main/docs).
+
 ## Contenido
 
 | ruta | contenido |
