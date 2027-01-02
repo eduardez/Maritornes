@@ -1,11 +1,14 @@
 //! Agent service orchestration: status, enroll, heartbeat, inventory.
 //!
 //! All network calls go through [`crate::transport::Transport`] against Ventero;
-//! durable node flags go through [`crate::state::Store`]. Maritornes never
+//! authenticated calls are RFC 9421 HTTP Message Signatures (`crate::signing`)
+//! over the node's static ECDSA P-256 key. Enrollment bootstrap (`start`,
+//! `poll`) is unauthenticated; `activate` is signed with the same key and
+//! proves possession. Durable node flags go through [`crate::state::Store`]. Maritornes never
 //! accepts offers, claims jobs or runs containers: ClearML owns scheduling and
 //! ClearML Agent does the work under supervision. Local pause always prevails.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -56,7 +59,7 @@ pub struct Status {
     pub paused: bool,
     pub draining: bool,
     pub key_fingerprint: String,
-    pub certificate_fingerprint: Option<String>,
+    pub public_key_pem: String,
     pub supervisor: SupervisorStatus,
 }
 
@@ -64,9 +67,6 @@ pub fn status(cfg: &Config, store: &Store, identity: &Identity) -> Result<Status
     let fp = identity
         .key_fingerprint()
         .unwrap_or_else(|_| "unknown".into());
-    let cert_fp = std::fs::read_to_string(identity.cert_path())
-        .ok()
-        .and_then(|pem| Identity::cert_fingerprint(&pem).ok());
     Ok(Status {
         node_name: cfg.node_name.clone(),
         version: crate::VERSION.into(),
@@ -74,13 +74,14 @@ pub fn status(cfg: &Config, store: &Store, identity: &Identity) -> Result<Status
         paused: store.paused()?,
         draining: store.draining()?,
         key_fingerprint: Identity::short_fp(&fp),
-        certificate_fingerprint: cert_fp.map(|f| Identity::short_fp(&f)),
+        public_key_pem: identity.public_key_pem()?,
         supervisor: clearml_agent::status(cfg)?,
     })
 }
 
-/// Enrollment step 1: register the node key with Ventero and print the
-/// verification URL + single-use code. No certificate exists yet.
+/// Enrollment step 1: register the node key fingerprint with Ventero and
+/// print the verification URL + single-use code. Unauthenticated; the key
+/// exists locally before this call.
 pub fn enroll_start(
     transport: &Transport,
     cfg: &Config,
@@ -107,57 +108,48 @@ pub fn enroll_poll_status(transport: &Transport, code: &str) -> Result<serde_jso
         .map_err(|e| anyhow::anyhow!("enroll poll failed: {e}"))
 }
 
-/// Enrollment step 3: submit the CSR for an approved code, store the issued
-/// certificate + CA chain. Returns the certificate fingerprint (short).
-pub fn enroll_issue(
-    transport: &Transport,
-    identity: &Identity,
-    code: &str,
-    hostname: &str,
-) -> Result<String> {
-    let csr = identity.make_csr(hostname)?;
-    let resp = transport
+/// Enrollment step 3: activate the approved code by signing an authenticated
+/// `/enroll/activate` request with the node key and sending its SPKI PEM.
+/// Proof of possession is the signature itself; no certificate is issued.
+/// Returns the short key fingerprint.
+pub fn enroll_activate(transport: &Transport, identity: &Identity, code: &str) -> Result<String> {
+    let public_key_pem = identity.public_key_pem()?;
+    transport
         .post_json(
-            "/enroll/csr",
-            &json!({ "enroll_code": code, "csr_pem": csr }),
+            "/enroll/activate",
+            &json!({ "enroll_code": code, "public_key_pem": public_key_pem }),
         )
-        .map_err(|e| anyhow::anyhow!("enroll csr failed: {e}"))?;
-    let cert = resp
-        .get("cert_pem")
-        .and_then(|v| v.as_str())
-        .context("approved enrollment without cert_pem")?;
-    let ca = resp.get("ca_pem").and_then(|v| v.as_str());
-    identity.store_cert(cert, ca)?;
-    let fp = Identity::cert_fingerprint(cert)?;
+        .map_err(|e| anyhow::anyhow!("enroll activate failed: {e}"))?;
+    let fp = identity.key_fingerprint()?;
     Ok(Identity::short_fp(&fp))
 }
 
-/// Full enrollment with polling: waits until approved, then submits the CSR.
-/// The node stays locally paused until `resume` after `doctor` (consent).
-pub fn enroll_wait_and_issue(
+/// Full enrollment with polling: waits until approved, then activates the key
+/// with a signed request. The node stays locally paused until `resume` after
+/// `doctor` (consent).
+pub fn enroll_wait_and_activate(
     base_url: &str,
     identity: &Identity,
     code: &str,
-    hostname: &str,
     timeout_secs: u64,
 ) -> Result<String> {
-    let transport = Transport::anonymous(TransportConfig::new(base_url.to_string()))?;
+    let bootstrap = Transport::anonymous(TransportConfig::new(base_url.to_string()))?;
+    let signed = Transport::with_identity(TransportConfig::new(base_url.to_string()), identity)?;
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
-        match enroll_poll_status(&transport, code) {
+        match enroll_poll_status(&bootstrap, code) {
             Ok(resp) => {
                 let status = resp
                     .get("status")
                     .and_then(|s| s.as_str())
                     .unwrap_or("pending");
                 match status {
-                    "approved" => return enroll_issue(&transport, identity, code, hostname),
+                    "approved" => return enroll_activate(&signed, identity, code),
                     "consumed" => anyhow::bail!("enrollment already consumed"),
                     "expired" => anyhow::bail!("enrollment expired"),
                     _ => {}
                 }
             }
-            // 202 is returned as a successful body by Transport; a 4xx surfaces as Fatal.
             Err(e) => return Err(e),
         }
         if Instant::now() >= deadline {
@@ -224,9 +216,27 @@ pub fn push_inventory(
     Ok(resp)
 }
 
-/// Ensure a transport exists; errors are explicit when not enrolled.
+/// Signed transport for authenticated node calls (RFC 9421 per request).
 pub fn node_transport(cfg: &Config, identity: &Identity) -> Result<Transport> {
     Transport::with_identity(TransportConfig::new(cfg.server_url.clone()), identity)
+}
+
+/// Rotate the node key: generate a fresh P-256 key alongside the active one,
+/// announce its SPKI PEM to Ventero signed with the **old** key, then promote
+/// it locally. Old credential stays valid server-side for the 7-day overlap.
+pub fn rotate_key(
+    transport: &Transport,
+    identity: &Identity,
+) -> Result<crate::identity::RotatedKey> {
+    let rotated = identity.rotate()?;
+    transport
+        .post_json(
+            "/node/rotate-key",
+            &json!({ "new_public_key_pem": rotated.new_public_key_pem }),
+        )
+        .map_err(|e| anyhow::anyhow!("rotate-key failed: {e}"))?;
+    identity.promote_rotated()?;
+    Ok(rotated)
 }
 
 /// CLI entry for `doctor` with the selected GPU UUID and live inventory.
