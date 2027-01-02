@@ -55,3 +55,30 @@ Agente de nodo comunitario para CervantesLabs. Ver
   integra y ejecuta los checks finales. Ningún subagente hace commit/push ni
   ejecuta GPU, Podman real, red o servicios externos.
 - Detalle de skills, agentes y comandos: `docs/agents.md`.
+
+## GitHub Projects e Issues (fuente de verdad)
+
+- **GitHub es la fuente de verdad operativa** para tareas, PRD, estado,
+  prioridad, implementación, evidencia y aceptación; no mantener un backlog
+  paralelo en Notion ni en prosa. Notion conserva contexto, decisiones y
+  enlaces.
+- Project: https://github.com/users/eduardez/projects/6 (Maritornes Roadmap),
+  vinculado a `eduardez/Maritornes`. PRD: Issue `#1`. Backlog: Issues `#2`–`#15`.
+- Antes de crear una issue, elemento de Project o PRD, comprobar Issues,
+  Projects y `main` para evitar duplicados; reutilizar o actualizar lo existente.
+- Cada tarea implementable es una issue de este repositorio vinculada al
+  Project, con alcance/PRD, dependencias, gate, prioridad y criterios de
+  aceptación. Los PR enlazan su issue; los commits la referencian.
+- Al coger una tarea: comprobar que no esté asignada ni en curso, reclamarla,
+  registrar SHA base, branch, agente/fecha, plan y bloqueos; pasar a In
+  Progress en el Project y registrar hitos en la issue.
+- Registrar en la issue, de forma saneada: cambios y archivos, decisiones y
+  motivos, comandos y resultados, tests no ejecutados y por qué, riesgos,
+  migraciones/compatibilidad/rollback y enlaces a PR/commits. Nunca pegar
+  secretos, tokens, detalles privados de infraestructura ni datos de
+  contribuidores.
+- Separar **Implementado** de **Validado**. No cerrar hasta cumplir y verificar
+  los criterios de aceptación; la aceptación física, externa o con servicios
+  reales queda explícitamente pendiente. No declarar despliegue por un merge.
+- Estados propuestos del Project: Backlog, Ready, In Progress, Blocked, Review,
+  Done. Sin asignaciones ni fechas inventadas.
