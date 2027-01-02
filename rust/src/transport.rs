@@ -1,14 +1,23 @@
-//! Node transport toward Ventero (mTLS with rustls).
+//! Node transport toward Ventero (HTTPS, RFC 9421 signed requests).
 //!
-//! Presents the node certificate + key, trusts the internal CA, retries only
-//! transient failures with exponential backoff + jitter honoring `Retry-After`,
-//! and keeps idempotency keys tied to the operation in the local store.
+//! Every authenticated request carries fresh `Signing-Input`/`Signature`
+//! headers (`crate::signing`) over the node's static P-256 key. Because each
+//! signature binds a single-use nonce, signing happens **per attempt** inside
+//! the retry loop: a retry after 429/5xx/timeout gets a fresh nonce (the
+//! previous nonce may already be consumed server-side). Business idempotency
+//! keys stay separate, persisted in the local store per operation so a retry
+//! replays the same logical request.
+//!
+//! TLS server certificate validation stays on (rustls webpki roots). The
+//! unauthenticated client is used only for enrollment bootstrap
+//! (`enroll/start`, `enroll/poll`).
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use std::time::Duration;
 
 use crate::identity::Identity;
+use crate::signing;
 use crate::state::Store;
 
 #[derive(Debug, Clone)]
@@ -56,37 +65,32 @@ impl std::error::Error for TransportError {}
 pub struct Transport {
     cfg: TransportConfig,
     client: reqwest::blocking::Client,
+    identity: Option<Identity>,
 }
 
 impl Transport {
-    /// Build a client armed with the node's mTLS identity.
+    /// Build a client armed with the node signing identity (no mTLS; the
+    /// static P-256 key signs each request via RFC 9421).
     pub fn with_identity(cfg: TransportConfig, identity: &Identity) -> Result<Self> {
-        let cert_pem = identity.cert_pem().ok();
-        let key_pem = identity.key_pem().ok();
-        let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30));
-        if let (Some(cert), Some(key)) = (cert_pem, key_pem) {
-            let combined = reqwest::Identity::from_pem(format!("{cert}\n{key}").as_bytes())
-                .context("loading node client identity (cert+key PEM)")?;
-            builder = builder.identity(combined);
-        }
-        let stored_ca = identity.ca_pem();
-        if let Some(ca) = stored_ca.as_deref() {
-            let cert = reqwest::Certificate::from_pem(ca.as_bytes())
-                .context("loading internal CA certificate")?;
-            builder = builder.add_root_certificate(cert);
-        }
-        builder = add_env_ca(builder, stored_ca.as_deref())?;
-        let client = builder.build().context("building HTTP client")?;
-        Ok(Self { cfg, client })
+        Self::build(cfg, Some(identity.clone()))
     }
 
-    /// Client without identity (bootstrap enrollment: CSR is not yet signed).
+    /// Client without identity, only for enrollment bootstrap (`enroll/start`,
+    /// `enroll/poll`). Authenticated endpoints require [`Self::with_identity`].
     pub fn anonymous(cfg: TransportConfig) -> Result<Self> {
-        let builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30));
-        let client = add_env_ca(builder, None)?
+        Self::build(cfg, None)
+    }
+
+    fn build(cfg: TransportConfig, identity: Option<Identity>) -> Result<Self> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
             .build()
             .context("building HTTP client")?;
-        Ok(Self { cfg, client })
+        Ok(Self {
+            cfg,
+            client,
+            identity,
+        })
     }
 
     pub fn post_json(
@@ -116,11 +120,35 @@ impl Transport {
         body: Option<&serde_json::Value>,
     ) -> std::result::Result<serde_json::Value, TransportError> {
         let url = format!("{}{}", self.cfg.base_url, path);
+        let host = host_from_url(&url)
+            .map_err(|e| TransportError::Fatal(format!("invalid server_url: {e}")))?;
+        let body_bytes: Option<Vec<u8>> = match body {
+            Some(b) => Some(
+                serde_json::to_vec(b)
+                    .map_err(|e| TransportError::Fatal(format!("encoding request body: {e}")))?,
+            ),
+            None => None,
+        };
         let mut attempt = 0u32;
         loop {
             let mut req = self.client.request(method.clone(), &url);
-            if let Some(b) = body {
-                req = req.json(b);
+            if let Some(bytes) = &body_bytes {
+                req = req
+                    .header("content-type", "application/json")
+                    .body(bytes.clone());
+            }
+            // Fresh nonce + timestamp per attempt: a retried request never
+            // resends a consumed nonce.
+            if let Some(identity) = &self.identity {
+                let signed = signing::sign_request(
+                    identity,
+                    method.as_str(),
+                    &url,
+                    &host,
+                    body_bytes.as_deref(),
+                )
+                .map_err(|e| TransportError::Fatal(format!("signing request: {e}")))?;
+                req = signed.apply(req);
             }
             let outcome = match req.send() {
                 Ok(resp) => {
@@ -187,19 +215,37 @@ impl Transport {
     }
 }
 
-fn add_env_ca(
-    builder: reqwest::blocking::ClientBuilder,
-    stored_ca: Option<&str>,
-) -> Result<reqwest::blocking::ClientBuilder> {
-    let Ok(ca) = std::env::var("MARITORNES_CA_CERT") else {
-        return Ok(builder);
+/// Host header value reqwest derives from the request URL: authority without
+/// userinfo and with the scheme's default port omitted.
+pub fn host_from_url(url: &str) -> Result<String> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        bail!("URL has no scheme");
     };
-    if ca.trim().is_empty() || stored_ca.is_some_and(|stored| stored.trim() == ca.trim()) {
-        return Ok(builder);
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.is_empty() {
+        bail!("URL has no host");
     }
-    let cert = reqwest::Certificate::from_pem(ca.as_bytes())
-        .context("loading MARITORNES_CA_CERT certificate")?;
-    Ok(builder.add_root_certificate(cert))
+    let default_port = match scheme {
+        "https" => Some("443"),
+        "http" => Some("80"),
+        _ => None,
+    };
+    // IPv6 literal: [::1]:8443
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            bail!("unterminated IPv6 host");
+        };
+        return Ok(match tail.strip_prefix(':') {
+            Some(port) if Some(port) != default_port => format!("[{addr}]:{port}"),
+            _ => format!("[{addr}]"),
+        });
+    }
+    Ok(match authority.rsplit_once(':') {
+        Some((h, port)) if Some(port) != default_port => format!("{h}:{port}"),
+        Some((h, _)) => h.to_string(),
+        None => authority.to_string(),
+    })
 }
 
 fn rand_jitter_ms(max: u64) -> u64 {
@@ -252,4 +298,31 @@ pub fn normalize_fingerprint(value: &str) -> Result<String> {
         }
     }
     bail!("invalid certificate fingerprint format")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_from_url;
+
+    #[test]
+    fn host_matches_reqwest_default_port_handling() {
+        assert_eq!(
+            host_from_url("https://nodes.example.com/api/v1/node/heartbeat").unwrap(),
+            "nodes.example.com"
+        );
+        assert_eq!(
+            host_from_url("https://nodes.example.com:443/x").unwrap(),
+            "nodes.example.com"
+        );
+        assert_eq!(
+            host_from_url("https://nodes.example.com:8443/x").unwrap(),
+            "nodes.example.com:8443"
+        );
+        assert_eq!(
+            host_from_url("http://localhost:8080/x").unwrap(),
+            "localhost:8080"
+        );
+        assert_eq!(host_from_url("http://localhost:80/x").unwrap(), "localhost");
+        assert_eq!(host_from_url("https://[::1]:8443/x").unwrap(), "[::1]:8443");
+    }
 }

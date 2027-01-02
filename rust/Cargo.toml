@@ -33,8 +33,8 @@ hex = "0.4"
 base64 = "0.22"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "blocking"] }
-rcgen = "0.13"
 nvml-wrapper = "0.10"
+p256 = { version = "0.13", features = ["ecdsa", "pem"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -66,6 +66,11 @@ fn legacy_reconcile_and_claim_commands_are_gone() {
 }
 
 #[test]
+fn parses_rotate_key_command() {
+    assert!(matches!(parse(&["rotate-key"]).command, Command::RotateKey));
+}
+
+#[test]
 fn global_config_flag_and_run_interval() {
     let cli = parse(&["--config", "/tmp/x.toml", "run", "--interval", "3"]);
     assert!(matches!(
