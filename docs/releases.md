@@ -63,7 +63,12 @@ gh attestation verify maritornes-v0.2.0-x86_64-unknown-linux-gnu.tar.gz \
 
 ## Instalación y actualización
 
-Con `config.toml` revisado y credenciales en entorno privado:
+Instalador de un comando con consentimiento integrado, verificación SHA-256 y
+guía de enrolamiento: `install/install.sh` (Linux) e `install/install.ps1`
+(PowerShell 7+); detalle en [install.md](install.md).
+
+Con `config.toml` revisado y credenciales en entorno privado (instalación
+manual por SHA-256):
 
 ```bash
 scripts/install-user.sh --from-release v0.2.0

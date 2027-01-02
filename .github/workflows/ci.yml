@@ -23,10 +23,43 @@ jobs:
           workspaces: rust
       - run: bash -n provision-gpu-worker.sh && bash tests/provision-test.sh
         working-directory: .
+      - run: bash tests/install-test.sh
+        working-directory: .
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+
+  installers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: bash -n
+        run: bash -n install/install.sh
+      - name: shellcheck install.sh
+        run: |
+          set -euo pipefail
+          command -v shellcheck >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
+          shellcheck --version
+          shellcheck -S warning install/install.sh
+      - name: Parse install.ps1 (pwsh when available, else static parse)
+        run: |
+          set -euo pipefail
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -File install/parse-check.ps1
+          else
+            python3 install/parse-check.py
+          fi
+      - name: Installer container test (ubuntu:latest, fake local release)
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/repo" -w /repo ubuntu:latest bash -c '
+            set -euo pipefail
+            apt-get update -qq
+            apt-get install -y -qq curl ca-certificates >/dev/null
+            su ubuntu -c "bash tests/install-test.sh"
+          '
 
   audit:
     runs-on: ubuntu-latest

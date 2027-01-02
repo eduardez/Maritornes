@@ -15,12 +15,14 @@ ADR-001 en `../infra/docs/decisions/0012-maritornes-comunidad.md`.
 | `provision-gpu-worker.sh` | modo **legado** piloto ClearML (solo pruebas internas de lectura). No usar junto al modo Maritornes en el mismo dispositivo. |
 | `.env.example` | plantilla de entorno para el modo legado (parser estricto, sin `source`/`eval`) |
 | `tests/provision-test.sh` | Comprobaciones del parser `.env` y de la validación de GPU |
+| `install/install.sh`, `install/install.ps1` | Instalador de un comando (Linux/Windows) con consentimiento integrado, verificación SHA-256, actualización/rollback/baja/doctor ([docs/install.md](docs/install.md)) |
 | `scripts/install-user.sh` | Instalación por SHA-256 (`install`, `--from-release`), servicio de usuario y rollback |
 | `scripts/acceptance-pr0{4,6,7}.sh` | guiones manuales de aceptación física (no aplican infraestructura) |
 | `rust/` | crate `maritornes` 0.1.0 (lib + bin): `cli`, `config`, `clearml_agent`, `identity`, `transport`, `state`, `policy`, `local`, `service`, `doctor`, `metrics`, `inventory/nvidia`; tests offline |
 | `.github/workflows/ci.yml` | CI: `fmt --check`, `clippy -D warnings`, `test --locked`, `doc` con `-D warnings`, `cargo audit` |
 | `.github/workflows/release.yml` | Release por tag `v*`: builds GNU/musl x86_64/aarch64, `SHA256SUMS`, SBOM, provenance |
 | `docs/releases.md` | Tagging manual, verificación de checksums/SBOM/provenance, instalación y rollback |
+| `docs/install.md` | Instalador de un comando, flujo de consentimiento, `consent.json`, actualización/rollback/baja no interactiva, `--doctor` |
 | `docs/architecture.md` | módulos, protocolo con Ventero, SQLite, política, ClearML Agent, CLI |
 | `docs/limitations.md` | límites y aceptación física pendiente |
 | `docs/agents.md` | skills, subagentes y flujo de verificación |
