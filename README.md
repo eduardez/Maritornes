@@ -15,10 +15,12 @@ ADR-001 en `../infra/docs/decisions/0012-maritornes-comunidad.md`.
 | `provision-gpu-worker.sh` | modo **legado** piloto ClearML (solo pruebas internas de lectura). No usar junto al modo Maritornes en el mismo dispositivo. |
 | `.env.example` | plantilla de entorno para el modo legado (parser estricto, sin `source`/`eval`) |
 | `tests/provision-test.sh` | Comprobaciones del parser `.env` y de la validación de GPU |
-| `scripts/install-user.sh` | Instalación por SHA-256, servicio de usuario y rollback |
+| `scripts/install-user.sh` | Instalación por SHA-256 (`install`, `--from-release`), servicio de usuario y rollback |
 | `scripts/acceptance-pr0{4,6,7}.sh` | guiones manuales de aceptación física (no aplican infraestructura) |
 | `rust/` | crate `maritornes` 0.1.0 (lib + bin): `cli`, `config`, `clearml_agent`, `identity`, `transport`, `state`, `policy`, `local`, `service`, `doctor`, `metrics`, `inventory/nvidia`; tests offline |
-| `.github/workflows/ci.yml` | CI: `fmt --check`, `clippy -D warnings`, `test --locked`, `doc` con `-D warnings` |
+| `.github/workflows/ci.yml` | CI: `fmt --check`, `clippy -D warnings`, `test --locked`, `doc` con `-D warnings`, `cargo audit` |
+| `.github/workflows/release.yml` | Release por tag `v*`: builds GNU/musl x86_64/aarch64, `SHA256SUMS`, SBOM, provenance |
+| `docs/releases.md` | Tagging manual, verificación de checksums/SBOM/provenance, instalación y rollback |
 | `docs/architecture.md` | módulos, protocolo con Ventero, SQLite, política, ClearML Agent, CLI |
 | `docs/limitations.md` | límites y aceptación física pendiente |
 | `docs/agents.md` | skills, subagentes y flujo de verificación |
@@ -94,6 +96,9 @@ queda detenida y el estado en pausa. Tras enrolamiento y diagnóstico,
 `systemctl --user enable --now maritornes.service` inicia el supervisor;
 `~/.local/share/maritornes/current resume` concede permiso local. No iniciar
 también un daemon ClearML independiente.
+
+Para instalar desde una release publicada: `scripts/install-user.sh --from-release v0.2.0`
+(verifica `SHA256SUMS`; detalle en `docs/releases.md`).
 
 Para actualizar, repetir `install` con el binario y digest nuevos. Para volver
 al binario anterior, `scripts/install-user.sh rollback`. Ambos dejan el agente

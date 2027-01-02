@@ -164,3 +164,23 @@ Formato: una entrada por PR de la ruta crítica PR00–PR07.
   `bash tests/provision-test.sh` 11/11.
 - Pendiente físico/manual: aceptación con Israfel (desconexión real y CUDA),
   ClearML real, Cloudflare/Helm/Terraform solo manifiestos sin aplicar.
+
+### CI/CD — releases verificables (2027-01-02)
+
+- `.github/workflows/ci.yml`: pin de actions por SHA, `permissions: contents: read`
+  y job `audit` con `cargo-audit@0.23.0` (falla solo en vulnerabilidades CVE;
+  avisos informativos no bloquean). Sin `audit.toml`.
+- Nuevo `.github/workflows/release.yml` (tags `v*` y `workflow_dispatch`,
+  concurrencia por tag, rechazo si la release ya existe): builds con `cross`
+  para `x86_64/aarch64-unknown-linux-gnu|musl`, tarballs
+  `maritornes-<tag>-<target>.tar.gz`, `SHA256SUMS`, SBOM CycloneDX
+  (`cargo-cyclonedx`), attestation de provenance y publicación con
+  `softprops/action-gh-release`; prerelease para `-rc.N`/`-beta.N`. No bumpea
+  versiones ni hace auto-update.
+- `scripts/install-user.sh`: nuevo modo `--from-release TAG [TARGET]` que
+  descarga tarball+SHA256SUMS de GitHub Releases y verifica sha256; se conserva
+  el modo manual `install BINARY SHA256`.
+- Nuevo `docs/releases.md`: tagging manual, verificación de checksums/SBOM/
+  provenance, instalación, rollback, perfil de interop `rfc9421-p256-v1`.
+- Validación estática local: `actionlint` y `shellcheck` (no se ejecutaron los
+  workflows; ninguna plataforma probada en hardware).

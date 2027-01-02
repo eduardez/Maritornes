@@ -18,12 +18,44 @@ loaded=$(systemctl --user show maritornes.service --property=FragmentPath --valu
 if [[ -n $loaded && $loaded != "$unit" ]]; then
   echo 'A different Maritornes unit is loaded' >&2; exit 1
 fi
+usage() { echo 'Usage: install-user.sh install BINARY SHA256 | --from-release TAG [TARGET] | rollback | uninstall' >&2; exit 2; }
+temp=
+tmp=
+cleanup() { [[ -z $temp ]] || rm -f -- "$temp"; [[ -z $tmp ]] || rm -rf -- "$tmp"; }
+trap cleanup EXIT
+if [[ ${1:-} == --from-release ]]; then
+  [[ $# == 2 || $# == 3 ]] || usage
+  tag=$2
+  [[ $tag =~ ^v[0-9A-Za-z._-]+$ ]] || usage
+  target=${3:-}
+  if [[ -z $target ]]; then
+    case $(uname -m) in
+      x86_64) target=x86_64-unknown-linux-gnu ;;
+      aarch64|arm64) target=aarch64-unknown-linux-gnu ;;
+      *) echo "Unsupported architecture: $(uname -m) (pass TARGET)" >&2; exit 2 ;;
+    esac
+  fi
+  [[ $target =~ ^(x86_64|aarch64)-unknown-linux-(gnu|musl)$ ]] || usage
+  tmp=$(mktemp -d "$root/releases/.fetch.XXXXXXXX")
+  base="https://github.com/eduardez/Maritornes/releases/download/$tag"
+  tarball="maritornes-$tag-$target.tar.gz"
+  curl -fsSL --proto '=https' -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
+  curl -fsSL --proto '=https' -o "$tmp/$tarball" "$base/$tarball"
+  (cd "$tmp" && awk -v f="$tarball" '$2 == f {print}' SHA256SUMS | sha256sum -c --status -) \
+    || { echo 'Checksum mismatch against SHA256SUMS' >&2; exit 1; }
+  [[ $(awk -v f="$tarball" '$2 == f {print $1}' "$tmp/SHA256SUMS") =~ ^[0-9a-f]{64}$ ]] \
+    || { echo 'No digest for artifact in SHA256SUMS' >&2; exit 1; }
+  [[ -f $conf ]] || { echo "Missing config: $conf" >&2; exit 2; }
+  tar -xzf "$tmp/$tarball" -C "$tmp" --strip-components=1 "maritornes-$tag-$target/maritornes"
+  sha=$(sha256sum "$tmp/maritornes" | cut -d' ' -f1)
+  set -- install "$tmp/maritornes" "$sha"
+fi
 case ${1:-} in
   install)
-    [[ $# == 3 && $3 =~ ^[0-9a-f]{64}$ && -f $conf ]] || { echo 'Expected install BINARY SHA256 and existing config.toml' >&2; exit 2; }
+    [[ $# == 3 && $3 =~ ^[0-9a-f]{64}$ && -f $conf ]] || usage
     version="releases/$3"
     temp=$(mktemp "$root/releases/.new.XXXXXXXX")
-    trap 'rm -f -- "$temp"' EXIT
+    trap cleanup EXIT
     install -m 700 -- "$2" "$temp"
     [[ $(sha256sum "$temp" | cut -d' ' -f1) == "$3" ]] || { echo 'Checksum mismatch' >&2; exit 1; }
     mv -fT "$temp" "$root/$version"
@@ -45,7 +77,7 @@ case ${1:-} in
     done
     echo 'Service removed. Configuration, credentials and state retained.'
     exit 0 ;;
-  *) echo 'Usage: install-user.sh install BINARY SHA256 | rollback | uninstall' >&2; exit 2 ;;
+  *) usage ;;
 esac
 if [[ -n $loaded ]]; then systemctl --user stop maritornes.service; fi
 binary="$root/$version"
@@ -55,7 +87,7 @@ if [[ $current != "$version" && $current =~ ^releases/[0-9a-f]{64}$ ]]; then
   ln -sfn "$current" "$root/previous"
 fi
 ln -sfn "$version" "$root/current"
-cat >"$unit" <<EOF
+cat >"$unit" <<UNIT
 # Managed by Maritornes install-user.sh
 [Unit]
 Description=Maritornes ClearML Agent supervisor
@@ -69,6 +101,6 @@ RestartSec=10
 UMask=0077
 [Install]
 WantedBy=default.target
-EOF
+UNIT
 systemctl --user daemon-reload
 printf 'Installed paused. After enrollment and doctor: systemctl --user enable --now maritornes.service\nExplicit consent: %s/current --config %s resume\n' "$root" "$conf"
