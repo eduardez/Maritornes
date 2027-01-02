@@ -17,6 +17,7 @@ pub mod local;
 pub mod metrics;
 pub mod policy;
 pub mod service;
+pub mod signing;
 pub mod state;
 pub mod transport;
 
