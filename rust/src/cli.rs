@@ -1,8 +1,8 @@
 //! Command line interface (clap derive).
 //!
-//! Subcommands: `enroll`, `install`, `availability`, `status`, `doctor`,
-//! `pause`, `resume`, `drain`, `stop --now`, `privacy`, `uninstall`, `once`,
-//! `run`. ClearML is the only scheduler/executor; the CLI only installs and
+//! Subcommands: `enroll`, `rotate-key`, `install`, `availability`, `status`,
+//! `doctor`, `pause`, `resume`, `drain`, `stop --now`, `privacy`, `uninstall`,
+//! `once`, `run`. ClearML is the only scheduler/executor; the CLI only installs and
 //! supervises its agent, reports inventory/heartbeat and serves local control.
 
 use anyhow::{Context, Result};
@@ -56,15 +56,17 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Enroll this node with Ventero (CSR, approval, certificate storage)
+    /// Enroll this node with Ventero (key fingerprint, approval, signed activation)
     Enroll {
         /// Wait for admin approval (seconds)
         #[arg(long, default_value_t = 600)]
         wait: u64,
-        /// Hostname presented in the certificate CN
+        /// Hostname reported to Ventero at enrollment
         #[arg(long)]
         hostname: Option<String>,
     },
+    /// Rotate the node signing key (signed with the old key, 7-day server overlap)
+    RotateKey,
     /// Install/verify the pinned ClearML Agent venv and private config
     Install {
         #[arg(long)]
@@ -169,12 +171,25 @@ pub fn run(cli: Cli) -> Result<()> {
                 println!("Approve this node at {url}");
             }
             println!("Enrollment code: {code} (expires in 10 minutes)");
-            let fp = service::enroll_wait_and_issue(&cfg.server_url, &identity, code, &host, wait)?;
+            let fp = service::enroll_wait_and_activate(&cfg.server_url, &identity, code, wait)?;
             // Newly enrolled nodes stay paused until local doctor + consent.
             store.set_paused(true)?;
             store.set_local_state("PAUSED")?;
-            println!("Enrolled. Certificate fingerprint: {fp}");
+            println!("Enrolled. Key fingerprint: {fp}");
             println!("Node is locally paused; run `maritornes doctor`, then `maritornes resume`.");
+            Ok(())
+        }
+        Command::RotateKey => {
+            let transport = service::node_transport(&cfg, &identity)?;
+            let rotated = service::rotate_key(&transport, &identity)?;
+            println!(
+                "Rotated key: old={} new={}",
+                Identity::short_fp(&rotated.old_fingerprint),
+                Identity::short_fp(&rotated.new_fingerprint)
+            );
+            println!(
+                "Old credential remains valid server-side for the 7-day overlap, then revoked."
+            );
             Ok(())
         }
         Command::Install { json } => {
@@ -210,7 +225,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
                 println!(
-                    "{} v{} state={} paused={} draining={} agent={} queue={} gpu={} key={} cert={}",
+                    "{} v{} state={} paused={} draining={} agent={} queue={} gpu={} key={}",
                     status.node_name,
                     status.version,
                     status.local_state,
@@ -220,7 +235,6 @@ pub fn run(cli: Cli) -> Result<()> {
                     status.supervisor.queue,
                     status.supervisor.gpu_uuid,
                     status.key_fingerprint,
-                    status.certificate_fingerprint.as_deref().unwrap_or("none")
                 );
             }
             Ok(())
@@ -405,14 +419,14 @@ fn print_doctor(report: &crate::doctor::DoctorReport, json: bool) {
 fn print_privacy(_json: bool) {
     let facts = json!({
         "leaves_the_machine": [
-            "node certificate fingerprint and hostname",
+            "node public key fingerprint, public key and hostname",
             "GPU inventory (uuid, model, vram, driver version)",
             "local state (AVAILABLE/PAUSED/DRAINING), policy booleans",
             "supervised ClearML Agent state (queue, pid, exit code)",
             "ClearML task results via the Ventero-managed ClearML queue"
         ],
         "never_leaves": [
-            "node private key (identity/key.pem, mode 600)",
+            "node private signing key (identity/key.pem, mode 600)",
             "ClearML credentials (private clearml.conf, mode 600)",
             "host filesystem outside ClearML task workdirs",
             "unrelated processes, environment variables or secrets"
